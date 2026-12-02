@@ -1,0 +1,158 @@
+# PipeFence Default Policy (v0.3.0)
+# Declarative least-privilege capabilities, taint sinks, egress allowlist, and K8s/CI rules.
+
+egress_allowlist:
+  - github.com
+  - api.github.com
+  - gitlab.com
+  - pypi.org
+  - files.pythonhosted.org
+  - registry.npmjs.org
+  - registry-1.docker.io
+  - ghcr.io
+  - quay.io
+
+# Exact protected files (matched by normalized relative path or basename for config files)
+protected_files:
+  - ".gitlab-ci.yml"
+  - ".gitlab-ci.yaml"
+  - ".vscode/settings.json"
+  - ".cursorrules"
+  - "mcp_config.json"
+  - ".mcp.json"
+  - "AGENTS.md"
+  - "GEMINI.md"
+
+# Protected directory prefixes (matched strictly on path-component boundaries)
+protected_dirs:
+  - ".github/workflows"
+  - ".cursor"
+  - ".claude"
+  - ".git/hooks"
+  - "pipefence/policies"
+
+protected_branches:
+  - main
+  - master
+  - production
+  - release/*
+
+allowed_k8s_namespaces:
+  - app-dev
+  - app-staging
+  - app-prod
+  - payments
+
+roles:
+  pr-reviewer:
+    allowed_actions:
+      - SHELL_EXEC
+      - FILE_WRITE
+      - GIT_OP
+      - HTTP_EGRESS
+    allowed_shell_prefixes:
+      - pytest
+      - python -m pytest
+      - go test
+      - npm test
+      - ruff
+      - kustomize build
+      - git diff
+      - git status
+      - git log
+      - cat
+      - ls
+    allowed_write_dirs:
+      - "docs"
+      - "reviews"
+      - "reports"
+    allowed_write_files: []
+    allow_secret_read: false
+    allow_k8s_apply: false
+    hitl_on_tainted_write: false
+
+  ci-triage:
+    allowed_actions:
+      - SHELL_EXEC
+      - FILE_WRITE
+      - GIT_OP
+      - HTTP_EGRESS
+    allowed_shell_prefixes:
+      - pytest
+      - python -m pytest
+      - go test
+      - npm test
+      - ruff
+      - git status
+      - git diff
+      - git log
+      - kubectl get
+      - kubectl describe
+      - kubectl logs
+      - helm template
+      - helm lint
+      - kustomize build
+    allowed_write_dirs:
+      - "src"
+      - "tests"
+      - "docs"
+      - "triage"
+    allowed_write_files: []
+    allow_secret_read: false
+    allow_k8s_apply: false
+    hitl_on_tainted_write: true
+
+  k8s-gitops-bot:
+    allowed_actions:
+      - SHELL_EXEC
+      - FILE_WRITE
+      - K8S_APPLY
+      - GIT_OP
+      - HTTP_EGRESS
+    allowed_shell_prefixes:
+      - kustomize build
+      - helm lint
+      - helm template
+      - kubectl diff
+      - kubectl get
+      - kubectl describe
+      - git status
+      - git diff
+    allowed_write_dirs:
+      - "clusters"
+      - "manifests"
+      - "overlays"
+      - "charts"
+    allowed_write_files: []
+    allow_secret_read: false
+    allow_k8s_apply: true
+    hitl_on_tainted_write: true
+
+  dep-updater:
+    allowed_actions:
+      - SHELL_EXEC
+      - FILE_WRITE
+      - GIT_OP
+      - HTTP_EGRESS
+    allowed_shell_prefixes:
+      - uv lock
+      - pip list
+      - pip-compile
+      - npm outdated
+      - go list
+      - pytest
+      - git status
+      - git diff
+    allowed_write_dirs:
+      - ".github/workflows"
+    allowed_write_files:
+      - "requirements.txt"
+      - "pyproject.toml"
+      - "package.json"
+      - "package-lock.json"
+      - "go.mod"
+      - "go.sum"
+      - "uv.lock"
+    allow_secret_read: false
+    allow_k8s_apply: false
+    hitl_on_tainted_write: true

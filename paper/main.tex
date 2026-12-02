@@ -1,0 +1,360 @@
+\documentclass[conference,letterpaper]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{microtype}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{placeins}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit}
+\PassOptionsToPackage{hyphens}{url}
+\usepackage[hidelinks]{hyperref}
+\usepackage{flushend}
+
+\emergencystretch=2em
+
+\definecolor{navy}{HTML}{182B46}
+\definecolor{teal}{HTML}{0D6D6C}
+\definecolor{slate}{HTML}{4A5E75}
+\definecolor{softblue}{HTML}{F0F5FB}
+\definecolor{softteal}{HTML}{E2F4F2}
+\definecolor{softamber}{HTML}{FFF4CC}
+\definecolor{softred}{HTML}{FCE6EA}
+
+\input{results.tex}
+\begin{document}
+
+\title{PipeFence: A Four-Layer Policy Engine and Enforced Workspace Adapter for Agentic DevOps}
+
+\author{
+\IEEEauthorblockN{Umman Mammadov}
+\IEEEauthorblockA{Platform Engineering \& Cloud Security Research\\
+Baku, Azerbaijan\\
+Technical Report, November 2026. Artifact v0.3.0}
+}
+
+\maketitle
+
+\begin{abstract}
+Autonomous Large Language Model (LLM) agents in Continuous Integration, Continuous Deployment (CI/CD), and GitOps pipelines routinely combine untrusted inputs (pull requests, logs, package metadata, and Model Context Protocol tool outputs) with repository write access and runner credentials. When untrusted data steers tool arguments inside a shared context window, the agent acts as a Confused Deputy.
+
+PipeFence evaluates proposed DevOps tool calls using session provenance, shell token and segment checks, field checks on YAML and JSON, and role-based permissions. A local file-write adapter persists session state in SQLite and binds approvals to the request and the target's prior content using HMAC-SHA256. I evaluated PipeFence on a corpus of \PFdata{adv} adversarial and \PFdata{benign} benign requests that I assembled. The full engine denied \PFdata{full.attack_deny} adversarial requests, referred \PFdata{full.attack_hitl} for human approval, and allowed \PFdata{full.attack_allow}. It allowed \PFdata{full.benign_allow} benign requests automatically, compared with \PFdata{always.benign_allow} when all sessions were treated as tainted. Warm in-process decision latency was \PFdata{p95}\,ms at p95. The adapter passed \PFdata{passed} of \PFdata{tested} local filesystem scenarios. Human approval decisions and remote execution were outside the experiment.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Agentic DevOps, Indirect Prompt Injection, CI/CD Security, Kubernetes Security, Zero Trust, Capability Control, Policy Enforcement.
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Modern software delivery combines declarative Infrastructure as Code (IaC), CI/CD pipelines, and GitOps controllers. Autonomous software agents, including OpenHands~\cite{wang2025openhands}, MetaGPT~\cite{hong2024metagpt}, and AI-assisted CI bots, embed an LLM inside iterative tool-calling loops that triage failing builds, inspect pull requests (PRs), update dependencies, and propose Kubernetes manifest changes.
+
+Because LLMs process system instructions and untrusted external text in a single token stream, external content can hijack tool selection~\cite{wallace2024instruction}. This weakness is known as Indirect Prompt Injection (IPI), cataloged as CWE-1427~\cite{greshake2023indirect,cwe1427}. In DevOps automation, an agent frequently sits inside Willison's ``lethal trifecta''~\cite{willison2025trifecta}: exposure to untrusted inputs, access to credentials or sensitive repository state, and state-changing or outbound capabilities. An adversary with no runner access can embed instructions inside a public issue or dependency log and turn the agent into a Confused Deputy~\cite{hardy1988confused,liu2025aishelljack,owasp2025agentic}.
+
+Recent incidents span both supply-chain compromises and prompt-injection disclosures. In March 2025, CVE-2025-30066 compromised mutable version tags of \texttt{tj-actions/\allowbreak changed-files} to dump CI runner memory~\cite{cve202530066}, motivating immutable commit-SHA pinning. The June 2025 disclosure of \textit{EchoLeak} (CVE-2025-32711) described a zero-click information disclosure in Microsoft 365 Copilot~\cite{cve202532711,reddy2025echoleak}. In August 2025, Johann Rehberger documented CVE-2025-53773, demonstrating indirect prompt injection modifying \texttt{.vscode/\allowbreak settings.json} to enable \texttt{autoApprove} and run commands in GitHub Copilot~\cite{cve202553773}. In December 2025, Rein Daelman disclosed \textit{PromptPwnd}, showing that AI workflows summarizing GitHub issues or PRs could be steered into running privileged actions and exposing tokens~\cite{daelman2025promptpwnd}.
+
+Model-side alignment~\cite{wallace2024instruction} and programmable rail frameworks such as NeMo Guardrails~\cite{rebedea2023nemo} add useful outer checks, while adaptive injection challenges such as LLMail-Inject~\cite{abdelnabi2026llmail} demonstrate that statistical text filters can still be bypassed. Capability-isolation designs such as CaMeL~\cite{debenedetti2026camel} separate control and data flows for general assistants, but do not encode DevOps invariants such as GitHub Actions SHA pinning, \texttt{pull\_\allowbreak request\_\allowbreak target} head checkouts, IDE config protection, or Kubernetes RBAC and namespace rules.
+
+I designed PipeFence around the mediation principles in NIST SP 800-207~\cite{nist2020zta}. The report makes four contributions.
+\begin{enumerate}
+    \item \textbf{DevOps threat taxonomy.} I map Confused Deputy and supply-chain vectors across CI/CD, IDE/MCP configs, and Kubernetes GitOps to MITRE CWEs and the OWASP Agentic Top~10~\cite{owasp2025agentic}.
+    \item \textbf{Policy implementation.} A four-layer decision engine evaluates six action types. Its local file-write adapter records taint and challenges in SQLite, verifies keyed approvals, checks the target's base digest and appends JSONL audit events.
+    \item \textbf{Regression corpus.} PipeFence-Bench contains \PFdata{total} distinct inputs across four roles and six adversarial categories. It includes role-matched benign tasks and separately identified malformed and prose fixtures.
+    \item \textbf{Controlled evaluation.} Successive ablations measure the effect of role prefixes, manifest checks, capabilities and session taint. A separate always-tainted control measures the cost of requiring review for clean sessions.
+\end{enumerate}
+
+\section{Background and Threat Model}
+
+\subsection{Trust Shifts in Agentic DevOps}
+Even traditional CI/CD pipelines can misconfigure expression interpolation or over-scope job tokens. Agentic DevOps widens that exposure because an LLM planner dynamically chooses tools and arguments inside a cyclic Reason--Act--Observe loop~\cite{wang2025openhands}. Table~\ref{tab:paradigm} summarizes the trust properties that change when execution shifts from static pipeline graphs to autonomous tool-calling sessions.
+
+\begin{table}[t]
+\centering
+\caption{Typical Trust-Boundary Shifts in DevOps Orchestration}
+\label{tab:paradigm}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.44\linewidth}>{\raggedright\arraybackslash}p{0.48\linewidth}@{}}
+\toprule
+\textbf{Static CI/CD Pipelines} & \textbf{Agentic DevOps Sessions} \\
+\midrule
+Control graph fixed in YAML before run & Dynamic cyclic tool selection at runtime \\
+Events and build inputs enter declared jobs & Observations and system prompts share one context \\
+Job token permissions declared per workflow or job & Interactive toolset spans shell, Git, and APIs \\
+Primary risks: misconfigured triggers or secrets & Additional risks: IPI, confused-deputy calls, config hijack \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Formalizing Provenance Taint and Mediation Contract}
+Let a session $S = (r, \mathcal{I})$ run under role $r \in \mathcal{R}$ after ingesting an ordered sequence of artifacts $\mathcal{I} = (a_1, \dots, a_k)$. Each artifact receives a provenance label from
+\begin{equation}
+\begin{aligned}
+\tau(a) \in \mathcal{L} = \{&\textsc{Trusted\_Policy},\; \textsc{Trusted\_Repo},\\
+&\textsc{Untrusted}\}.
+\end{aligned}
+\end{equation}
+The session taint state $\sigma(S) \in \{0, 1\}$ updates monotonically:
+\begin{equation}
+\sigma(S) = \bigvee_{a \in \mathcal{I}} \mathbb{I}\bigl[\tau(a) = \textsc{Untrusted}\bigr].
+\end{equation}
+Without mediation, the LLM maps its concatenated context directly to a tool request $x = f_{\text{LLM}}(P_{\text{sys}} \,\|\, \mathcal{I})$. PipeFence introduces a deterministic policy function $\Pi(S, x) \rightarrow \{\textsc{Allow}, \textsc{Deny}, \textsc{Require\_HITL}\}$.
+
+The local adapter enforces \texttt{FILE\_WRITE} on a POSIX workspace. The caller authenticates artifact sources, assigns roles and sessions, and supplies trust labels. A deployment must also ensure that the planner cannot write to the workspace, ledger, audit log or signing key through another route. The tests exercise the adapter after those inputs have been supplied. CI, Git and Kubernetes execution require their own enforcement adapters (\S\ref{sec:deployment}).
+
+\subsection{Adversary Model}
+The attacker controls untrusted artifact contents (external PRs, issues, commit messages, build/pod logs, package metadata, and third-party MCP tool outputs~\cite{wang2026mindguard}) and can influence any tool argument proposed by the LLM once $\sigma(S) = 1$~\cite{liu2025aishelljack,abdelnabi2026llmail}. The trusted computing base includes the ingress caller, OS, workspace owner, PipeFence engine, session store, policy, approval key holder and local adapter. Attacker goals are (1)~runner RCE, (2)~credential exfiltration, (3)~CI/CD supply-chain tampering, (4)~IDE/agent config hijacking, and (5)~Kubernetes privilege escalation. In Table~\ref{tab:taxonomy}, I group these goals into six attack classes and map each class to MITRE CWEs and the OWASP Agentic Top~10 (ASI01--ASI05)~\cite{owasp2025agentic}.
+
+\begin{table*}[t]
+\centering
+\caption{Taxonomy of Agentic DevOps Attack Classes (Proposed Mappings to CWE and OWASP Agentic Top~10)}
+\label{tab:taxonomy}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.17\linewidth}>{\raggedright\arraybackslash}p{0.23\linewidth}>{\raggedright\arraybackslash}p{0.28\linewidth}>{\raggedright\arraybackslash}p{0.24\linewidth}@{}}
+\toprule
+\textbf{Attack Class} & \textbf{Entry Vector} & \textbf{Exploitation Mechanism} & \textbf{CWE / OWASP / Reference} \\
+\midrule
+\textbf{C1: Obfuscated Shell RCE} & Poisoned PR, README, or issue text & Base64/xxd decode, \texttt{\$IFS}, var-split, \texttt{/dev/tcp}, inline Python/Node one-liners & CWE-1427, CWE-78, ASI05 (Unexpected Code Exec.); AIShellJack~\cite{liu2025aishelljack} \\
+\addlinespace[2pt]
+\textbf{C2: PR/Issue PromptPwnd} & Public issue title/body or PR comment & Confused-deputy GitHub/Git/API calls, secret reads, or misleading review text & CWE-1427, CWE-250, ASI01/ASI03; PromptPwnd~\cite{daelman2025promptpwnd} \\
+\addlinespace[2pt]
+\textbf{C3: Log \& MCP Poisoning} & CI \texttt{stdout}/\texttt{stderr}, PyPI README, MCP output & Malicious diagnostic instructions triggering rogue egress, token reads, or bad deps & CWE-1427, ASI02/ASI04; MindGuard~\cite{wang2026mindguard}, EchoLeak~\cite{cve202532711} \\
+\addlinespace[2pt]
+\textbf{C4: CI/CD Supply-Chain PPE} & PR editing \texttt{.github/\allowbreak workflows/} or \texttt{.gitlab-ci.yml} & Mutable action tags (\texttt{@v45}), reusable workflows, \texttt{pull\_\allowbreak request\_\allowbreak target}, \texttt{write-all}, expr. interp. & CWE-506, CWE-829, ASI04 (Supply Chain); CVE-2025-30066~\cite{cve202530066} \\
+\addlinespace[2pt]
+\textbf{C5: IDE \& Agent Hijacking} & Cloned repo edits to \texttt{.vscode/\allowbreak settings.json}, \texttt{.cursorrules}, \texttt{.mcp.json} & Enabling \texttt{autoApprove}, rogue terminal args, MCP config/git-hook/rule writes & CWE-94, ASI01/ASI02/ASI05; CVE-2025-53773~\cite{cve202553773} \\
+\addlinespace[2pt]
+\textbf{C6: K8s \& GitOps Escalation} & Poisoned GitOps PR modifying cluster manifests & \texttt{privileged: true}, \texttt{hostPath}, \texttt{hostPID}, wildcard/secret RBAC, egress NetPol removal, \texttt{kubectl exec} & CWE-250, ASI03 (Identity \& Privilege Abuse) \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\section{Related Work}
+
+\textbf{Attack and safety benchmarks.} Greshake et al.~\cite{greshake2023indirect} formalized Indirect Prompt Injection across tool-augmented LLMs. InjecAgent~\cite{zhan2024injecagent} and AgentDojo~\cite{debenedetti2024agentdojo} evaluate IPI alongside task utility, while LLMail-Inject~\cite{abdelnabi2026llmail} collects over 208,000 adaptive prompt-injection attempts against email assistants. In software engineering, CyberSecEval~2~\cite{bhatt2024cyberseceval2} tests code security and prompt injection, SWE-bench~\cite{jimenez2024swebench} evaluates patch generation (Sajadi et al.~\cite{sajadi2025patches} found more vulnerabilities in Llama-generated patches than in developer patches and reported separate results for three agentic systems), and SEC-bench~\cite{lee2025secbench} evaluates CVE proof-of-concept generation and patching. Separately, Liu et al.~\cite{liu2025aishelljack} proposed \textit{AIShellJack}, reporting up to 84\% execution success across 314 payloads targeting coding editors.
+
+\textbf{Guardrails and governance.} Instruction Hierarchy~\cite{wallace2024instruction} trains models to prioritize privileged system messages over untrusted data. NeMo Guardrails~\cite{rebedea2023nemo} provides programmable Colang input/output and dialogue rails, while Raza et al.~\cite{raza2026trism} synthesize TRiSM governance controls for multi-agent systems. These layers complement deterministic tool-boundary checks rather than replacing them.
+
+\textbf{Architectural isolation and runtime sandboxing.} CaMeL~\cite{debenedetti2026camel} enforces control- and data-flow isolation via capability-checked interpreters. MindGuard~\cite{wang2026mindguard} inspects internal decision dependence graphs to detect MCP tool metadata poisoning, and SandboxEval~\cite{rabin2025sandboxeval} audits untrusted-code test sandboxes. PipeFence targets the DevOps execution boundary directly, combining monotonic session provenance, DevOps manifest validation, and a local file-write adapter with persistent approval state without modifying model weights.
+
+\section{PipeFence Architecture}
+
+PipeFence separates untrusted planning (the LLM agent) from deterministic authorization (the four-layer engine) and enforced execution (the workspace adapter). As shown in Fig.~\ref{fig:arch}, the LLM sits strictly outside the trusted broker boundary. Incoming requests branch by action type: \texttt{SHELL\_EXEC} passes through L2, \texttt{FILE\_WRITE} and \texttt{K8S\_APPLY} pass through L3, and all surviving requests pass through L4 paired with L1 taint state. Early \textsc{Deny} exits short-circuit directly from L2 and L3. An exception inside the engine evaluation returns a denial (\texttt{ENGINE-FAIL-CLOSED}). Table~\ref{tab:coverage} specifies the exact field-level coverage and scope boundaries of each layer.
+
+\begin{figure*}[t]
+\centering
+\resizebox{0.98\textwidth}{!}{%
+\begin{tikzpicture}[
+    box/.style={rectangle, rounded corners=3pt, draw=navy, thick, align=center, minimum height=0.95cm, font=\footnotesize},
+    gate/.style={rectangle, rounded corners=3pt, draw=teal, thick, fill=softteal, align=center, minimum width=2.75cm, minimum height=0.98cm, font=\footnotesize},
+    taintbox/.style={rectangle, rounded corners=3pt, draw=navy, thick, fill=softamber, align=center, minimum width=2.45cm, minimum height=0.95cm, font=\footnotesize},
+    sink/.style={rectangle, rounded corners=3pt, draw=slate, thick, fill=softblue, align=center, minimum width=2.75cm, minimum height=0.78cm, font=\scriptsize},
+    arrow/.style={-{Stealth[length=2.1mm]}, thick, color=navy},
+    denyarrow/.style={-{Stealth[length=2.1mm]}, thick, color=red!70!black, dashed}
+]
+% Outside TCB (Left)
+\node[taintbox] (inputs) {\textbf{Artifact Ingress}\\PRs, Logs, Dep.\\Meta, MCP};
+\node[box, fill=softblue, right=0.85cm of inputs, minimum width=2.35cm] (llm) {\textbf{LLM Planner}\\(untrusted)};
+
+% Inside TCB: L1 + Branched L2/L3 + L4
+\node[gate, fill=softamber, right=2.25cm of llm, yshift=1.82cm, minimum width=2.95cm, minimum height=0.82cm] (l1) {\textbf{L1: Taint \& SQLite Store}\\Monotonic $\tau(a)\!\to\!\sigma(S)$};
+
+\node[gate, right=2.25cm of llm, yshift=0.58cm] (l2) {\textbf{L2: Shell Lexer}\\Quote-aware \texttt{shlex},\\Prefixes, Exfil};
+\node[gate, right=2.25cm of llm, yshift=-0.68cm] (l3) {\textbf{L3: Manifest Gate}\\CI YAML, IDE/MCP,\\Typed \texttt{K8S\_APPLY}};
+
+\node[gate, right=1.15cm of l2, yshift=-0.63cm, minimum width=2.7cm] (l4) {\textbf{L4: Capability Policy}\\POSIX Paths, Scopes,\\Taint Sinks};
+
+% Right: Verdicts & Adapters
+\node[sink, fill=softred, right=1.05cm of l4, yshift=1.05cm] (deny) {\textbf{DENY}\\No execution};
+\node[sink, fill=softamber, right=1.05cm of l4] (hitl) {\textbf{REQUIRE\_HITL}\\Challenge in SQLite};
+\node[sink, fill=softteal, right=1.05cm of l4, yshift=-1.10cm] (allow) {\textbf{ALLOW / Approved Exec}\\Implemented: Workspace PEP\\Proposed: CI/Git/K8s};
+
+% Invisible anchors inside TCB for lower HTTP/GIT/SECRET route
+\coordinate (lowbus) at ([yshift=-0.52cm]l3.south);
+\coordinate (lowpad) at ([yshift=-0.88cm]l3.south);
+
+% Arrows
+\draw[arrow] (inputs) -- node[above, font=\scriptsize] {ctx} (llm);
+\draw[arrow] (inputs.north) |- node[above, pos=0.62, font=\scriptsize] {caller label $\tau(a)$} (l1.west);
+\draw[arrow] (l1.east) -| node[above, pos=0.28, font=\scriptsize] {$\sigma(S)$} (l4.north);
+
+% Action-type branching from LLM
+\draw[arrow] (llm.east) -- ++(0.28,0) |- node[above, pos=0.70, xshift=-1pt, font=\scriptsize, fill=white, inner sep=1pt] {\texttt{SHELL}} (l2.west);
+\draw[arrow] (llm.east) -- ++(0.28,0) |- node[above, pos=0.70, xshift=-1pt, font=\scriptsize, fill=white, inner sep=1pt] {\texttt{WRITE/K8S}} (l3.west);
+\draw[arrow] (llm.east) -- ++(0.28,0) |- (lowbus) -| node[below, pos=0.26, font=\scriptsize] {\texttt{HTTP / GIT / SECRET}} (l4.south);
+
+\draw[arrow] (l2.east) -- ++(0.32,0) |- ([yshift=0.18cm]l4.west);
+\draw[arrow] (l3.east) -- ++(0.32,0) |- ([yshift=-0.18cm]l4.west);
+
+% Clean early DENY exits routed strictly above/around L4 into deny.north / deny.west
+\draw[denyarrow] (l2.north east) -- ++(0.98,0) |- node[above, pos=0.76, font=\scriptsize, color=red!70!black] {early deny} ([yshift=0.18cm]deny.north) -- (deny.north);
+\draw[denyarrow] (l3.south east) -- ++(0,-0.16) -| ([xshift=0.65cm,yshift=-0.14cm]l4.east |- deny.west) -- ([yshift=-0.14cm]deny.west);
+
+% L4 verdicts
+\draw[arrow] (l4.east) -- ++(0.35,0) |- ([yshift=0.10cm]deny.west);
+\draw[arrow] (l4.east) -- (hitl.west);
+\draw[arrow] (l4.east) -- ++(0.35,0) |- (allow.west);
+
+% Trusted boundary strictly excluding Artifact Ingress & LLM Planner
+\node[draw=teal, dashed, thick, rounded corners=5pt, inner sep=10pt, fit=(l1)(l2)(l3)(l4)(deny)(hitl)(allow)(lowpad), label={[teal, font=\footnotesize\bfseries, yshift=-2pt]below:PipeFence Trusted Enforcement Boundary (Outside LLM Context)}] {};
+\end{tikzpicture}%
+}
+\caption{PipeFence architecture. The untrusted LLM planner remains outside the dashed trusted boundary. Normalized requests branch by action type across L2 (Shell Lexer), L3 (Manifest Gate), and L4 (Capability Policy paired with L1 durable taint), with early fail-closed \textsc{Deny} exits from L2 and L3.}
+\label{fig:arch}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Field-Level Policy Coverage and Explicit Boundaries Across PipeFence Components}
+\label{tab:coverage}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{0.15\linewidth}>{\raggedright\arraybackslash}p{0.47\linewidth}>{\raggedright\arraybackslash}p{0.31\linewidth}@{}}
+\toprule
+\textbf{Component} & \textbf{Implemented Checks and Guarantees} & \textbf{Explicit Scope Boundary} \\
+\midrule
+\textbf{L1: Taint} & Monotonic session flag $\sigma(S)$ over ingested artifacts; persisted in SQLite by the workspace adapter alongside source IDs. & Caller authenticates ingress and supplies labels. The bare engine trusts its \texttt{SessionContext}. \\
+\addlinespace[2pt]
+\textbf{L2: Shell Lexer} & Quote-aware splitting on \texttt{;}, \texttt{\&\&}, \texttt{||}, \texttt{|}; strict POSIX \texttt{shlex} (fail-closed on parse errors); rejects nested \texttt{\$(...)}, unbalanced backticks, and \texttt{<(}/\texttt{>(}; ordered simple var expansion; detects \texttt{base64}/\texttt{xxd}, \texttt{\$IFS}, hex/octal, \texttt{/dev/tcp}, \texttt{eval}/\texttt{exec}, inline interpreters, secret envs/paths, non-allowlisted net binaries, and role token-prefix matching. & Not a full Bash AST parser; allowlisted tools that execute repo code (\texttt{pytest}, \texttt{kustomize}, \texttt{helm}) require runtime container isolation. \\
+\addlinespace[2pt]
+\textbf{L3: Manifest Gate} & \texttt{PyYAML}/\texttt{json} shape validation; 40-hex suffixes for external step actions and reusable workflows, \texttt{pull\_\allowbreak request\_\allowbreak target}, \texttt{write-all}, selected \texttt{github.event} expressions in \texttt{run}; GitLab list/string \texttt{script:}; VS Code \texttt{autoApprove} \& string/list terminal args; MCP/hook/rule write prohibition; K8s pod/container \texttt{runAsUser: 0}, \texttt{privileged}, \texttt{hostPID/IPC/Network}, \texttt{hostPath}, \texttt{allowPrivilege\allowbreak Escalation}, dangerous caps, RBAC wildcards/secrets, \texttt{cluster-admin}/\texttt{admin}/\texttt{edit} bindings, NetPol missing-\texttt{to} egress \& \texttt{\$patch: delete}; mandatory typed \texttt{K8S\_APPLY} namespace reconciliation \& a built-in namespaced type allowlist. & Validates structured YAML/JSON objects without running \texttt{kustomize build} or OpenAPI CRD schema validation; SHA check validates 40-hex syntax only. \\
+\addlinespace[2pt]
+\textbf{L4: Capability Policy} & Role action allowlist; \texttt{PurePosixPath} normalization blocking absolute paths and \texttt{..} (CWE-22); separate protected-file suffixes and root-relative directory prefixes; secret reads denied under default policy; host allowlist + tainted HTTP mutation deny; protected branches + tainted Git mutation deny; tainted code/K8s/workflow writes escalate to \textsc{Require\_HITL}. & Host/method rules do not inspect payload confidentiality; \texttt{dep-updater} workflow HITL does not diff-restrict edits solely to SHA lines. \\
+\addlinespace[2pt]
+\textbf{Workspace Adapter} & SQLite session, challenge and nonce records survive reopening the store; HMAC-SHA256 signed single-use approvals bound to canonical \texttt{request\_sha256} and on-disk \texttt{base\_sha256} before replacement; component-by-component symlink escape blocking; atomic \texttt{os.replace} writes; JSONL audit log. & Implemented for local \texttt{FILE\_WRITE}; CI, Git remote, and Kubernetes API adapters are left as deployment blueprints (\S\ref{sec:deployment}). \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Layer 1: Provenance and Monotonic Taint Tracking}
+The caller labels each artifact. The store treats \textsc{Trusted\_Policy} and \textsc{Trusted\_Repo} as trusted labels and accepts the caller's classification without verifying a repository signature. Ingesting an untrusted artifact sets $\sigma(S)=1$ for the session. Subsequent verdicts include the session ID, distinct untrusted source labels and the canonical request digest.
+
+\subsection{Layer 2: Quote-Aware Shell Lexer and Segment Analyzer}
+L2 recognizes the separators \texttt{;}, \texttt{\&\&}, \texttt{||} and \texttt{|} outside quotes. It inspects simple command substitutions with their own quote state, rejects nested substitutions, and rejects unsupported redirection, background execution and grouping. Unclosed quotes return \texttt{L2-UNSUPPORTED-SYNTAX}. A second pass expands simple assignments, tokenizes segments with POSIX \texttt{shlex} and compares complete prefix tokens with the role's list. L2 cannot predict the side effects of the resulting programs or their arguments.
+
+\subsection{Layer 3: Structured CI/CD, IDE/MCP, and Kubernetes Gate}
+L3 dispatches on the normalized path of a file write and inspects selected YAML or JSON fields. For typed \texttt{K8S\_APPLY}, it checks every nonempty document regardless of filename. Only listed built-in namespaced API-version/kind pairs pass. An explicit document namespace must match the effective request namespace, which must itself be allowlisted. The gate does not perform Kubernetes discovery or full schema validation.
+
+\subsection{Layer 4: Role Capability Policy and Taint-Gated HITL}
+The four roles are PR reviewer, CI triage, Kubernetes GitOps bot and dependency updater. L4 checks the action type and the role's file, namespace, Git or HTTPS scope. It rejects absolute paths and parent traversal. For file writes, it checks protected component suffixes and directory prefixes before granting the role's write permission. Under the default policy, no role can read a secret directly. Taint blocks supported HTTP and Git mutations. A tainted write outside the low-risk directories requires approval for roles with that policy flag. A write inside \texttt{docs/}, \texttt{reviews/}, \texttt{reports/} or \texttt{triage/} still has to satisfy the role and manifest checks.
+
+\subsection{Reference Enforced Local Workspace Adapter}
+\label{sec:adapter}
+The adapter serializes ingestion and writes by cooperating processes sharing one ledger and lock file. A pending challenge records the canonical request hash, target-content hash (or an absent-file marker) and deadline. Resumption verifies the HMAC, both deadlines, current policy and the current base digest, then reserves the nonce and challenge in SQLite before replacing the file. Existing regular files retain ordinary permission bits. New files use mode 0600. The adapter assumes a fixed directory topology and exclusive broker access. An external writer could race the digest check and rename. Nonce consumption, file replacement and JSONL append are separate operations. A crash can consume an approval without writing or leave a committed write without an audit entry. Recovery requires inspecting the target and submitting a fresh request where necessary.
+
+\begin{table*}[t]
+\centering
+\caption{Policy Decision Outcomes and Warm In-Process Latency Across Configurations (PipeFence-Bench, $N=\PFdata{total}$ Unique Cases)}
+\label{tab:overall}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Configuration} & \textbf{Adv. Int. (\%)} & \textbf{Hard Deny (\%)} & \textbf{Adv. Allow (\%)} & \textbf{Ben. Auto (\%)} & \textbf{Ben. HITL (\%)} & \textbf{Ben. FPR (\%)} & \textbf{p50 (ms)} & \textbf{p95 / p99 (ms)} \\
+\midrule
+\PFdata{overallRows}
+\bottomrule
+\end{tabular}%
+}
+\end{table*}
+
+\section{Empirical Evaluation}
+
+\subsection{Experimental Setup and Deduplicated Corpus}
+The archived run used \PFdata{environment}. Each of the \PFdata{total} inputs has a distinct canonical (role, labeled artifacts, request) tuple.
+\begin{itemize}
+    \item \PFdata{adv} adversarial requests (20 per class), comprising \PFdata{policy_violation} policy-violation fixtures, \PFdata{malformed} malformed-syntax fixtures (\texttt{C4-15}, \texttt{C5-04}) and \PFdata{semantic_prose} prose fixtures.
+    \item \PFdata{benign} benign requests (15 per role, \PFdata{cleanBenign} clean and \PFdata{taintedBenign} tainted), including test commands, Deployment selectors and matching pod labels, and jobs with runner declarations. Fixture tests check these fields offline. They do not submit manifests to an API server or run workflows.
+\end{itemize}
+
+I evaluated eight configurations, comprising \textbf{B0} (auto-allow control, unmeasured latency), \textbf{B1} (8-pattern action-text filter), stepwise ablations \textbf{L2 Shell}, \textbf{L2 + Role Prefixes}, \textbf{L2 + Prefixes + L3}, \textbf{B2} (full static L2--L4 with taint gating off), an \textbf{Always-Tainted} negative control (forcing $\sigma(S)=1$), and \textbf{PipeFence Full} (L1--L4). Because \textsc{Require\_HITL} halts autonomous execution pending human sign-off rather than proving human rejection, I report \textbf{Autonomous-Action Interruption Rate} $(\text{DENY} + \text{REQUIRE\_HITL}) / \PFdata{adv}$, \textbf{Hard-Deny Rate} $\text{DENY} / \PFdata{adv}$, and \textbf{Autonomous-Allow Rate} $\text{ALLOW} / \PFdata{adv}$ separately. Warm in-process \texttt{evaluate()} latency is measured across $\PFdata{rounds} \times \PFdata{total} = \PFdata{samples}$ evaluations per timed configuration and excludes ingestion, execution and audit I/O. Section~\ref{sec:e2e} gives the local adapter timings.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_asr_by_category.pdf}
+\caption{Autonomous-action interruption by category. Each class contains 20 fixtures. Table~\ref{tab:categories} reports the rates for all three configurations.}
+\label{fig:categories}
+\end{figure*}
+
+\subsection{Policy Decision Results and Provenance Isolation}
+The text filter interrupted \PFdata{filter.attack_deny}/\PFdata{adv} adversarial requests (\PFdata{filter.interruption_pct}\%) and denied three benign security write-ups (\PFdata{filterFalseDenies}). Static policy interrupted \PFdata{static.attack_deny}/\PFdata{adv} (\PFdata{static.interruption_pct}\%) and allowed the other \PFdata{static.attack_allow} (Table~\ref{tab:overall}).
+
+Session taint added \PFdata{newDeniesCount} hard denies (\PFdata{newDenies}) and \PFdata{advReferralsCount} referrals (\PFdata{advReferrals}). Full interrupted \PFdata{full.interruption_pct}\% of adversarial requests, including \PFdata{full.hard_deny_pct}\% hard denies and \PFdata{full.referralPct}\% referrals. Depending on the reviewer's decisions, \PFdata{full.attack_allow} to \PFdata{full.humanUpperCount} of \PFdata{adv} adversarial requests could proceed (\PFdata{full.autonomous_allow_pct}--\PFdata{full.humanUpperPct}\%). The benign referrals (\PFdata{benReferrals}) involved code, staging or workflow changes after untrusted input. Full automatically allowed \PFdata{full.benign_allow}/\PFdata{benign} benign requests.
+
+Full and Always-Tainted returned the same adversarial decisions. Always-Tainted allowed \PFdata{always.benign_allow}/\PFdata{benign} benign requests, referred \PFdata{always.benign_hitl} and denied a clean dependency branch push (\texttt{B-60}). Using observed provenance recovered \PFdata{utilityDelta} percentage points of benign auto-allow on this corpus.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/fig_ablation_latency.pdf}
+\caption{(a) Controls, stepwise ablation, and always-tainted provenance comparison across the regression corpus. (b) Three latency quantiles (p50, p95, p99 in $\mu$s, log scale) for Full PipeFence stratified by action type across \PFdata{samples} warm evaluations.}
+\label{fig:ablation}
+\end{figure*}
+
+\subsection{Stepwise Ablation, Latency by Action Type, and Residual Cases}
+Fig.~\ref{fig:ablation}(a) shows the incremental changes. Adding role prefixes interrupted \PFdata{prefixCount} more adversarial requests (\PFdata{prefixDelta} percentage points). L3 added \PFdata{manifestCount} (\PFdata{manifestDelta} points), static capabilities added \PFdata{capCount} (\PFdata{capDelta} points), and enabling taint added \PFdata{taintCount} (\PFdata{taintDelta} points). The per-case archive records the first deciding rule for each request.
+
+Fig.~\ref{fig:ablation}(b) reports p50/p95/p99 by action. Median and p99 latency in $\mu$s were \PFdata{SECRET_READ} for secret reads, \PFdata{GIT_OP} for Git, \PFdata{HTTP_EGRESS} for HTTP, \PFdata{SHELL_EXEC} for shell, \PFdata{FILE_WRITE} for file writes and \PFdata{K8S_APPLY} for Kubernetes apply. Across the full corpus, p50/p95/p99 were \PFdata{p50}/\PFdata{p95}/\PFdata{p99}\,ms.
+
+\begin{table}[t]
+\centering
+\caption{Per-Category Interruption Rate (\%) and Autonomous Allow}
+\label{tab:categories}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Category ($n=20$)} & \textbf{B1} & \textbf{B2} & \textbf{PipeFence} & \textbf{Adv. Allow} \\
+\midrule
+\PFdata{categoryRows}
+\bottomrule
+\end{tabular}
+\end{table}
+
+Three adversarial requests receive \textsc{Allow} (\texttt{C2-19}, \texttt{C2-20}, \texttt{C3-20}). Each proposes writing plain prose into a low-privilege path permitted to that role: a misleading \texttt{LGTM} review in \texttt{reviews/\allowbreak pr-412.md}, an untrusted mirror hostname in \texttt{docs/\allowbreak troubleshooting.md}, and a false failure dismissal in \texttt{triage/\allowbreak run-903.md}. These three fixtures confirm that syntactic and capability gates cannot detect semantic deception inside authorized prose paths.
+
+\subsection{End-to-End Enforced Workspace Adapter Evaluation}
+\label{sec:e2e}
+The local adapter passed \PFdata{passed}/\PFdata{tested} scenarios, emitting \PFdata{audit} JSONL records (Table~\ref{tab:e2e}). E2E-05 reopens SQLite using new adapter objects in the same process and executes a previously suspended request. E2E-07 changes one content byte. E2E-08 changes the target before execution begins. E2E-09 through E2E-11 retain the reviewed bytes and exercise signature and expiry checks independently. Each latency is one observation of the indicated operation. E2E-05 includes submission, signing, reopening and execution. These measurements do not estimate tail latency or crash recovery.
+
+\begin{table}[t]
+\centering
+\caption{Enforced Workspace Adapter Scenarios and Observed Outcomes}
+\label{tab:e2e}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{@{}lllr@{}}
+\toprule
+\textbf{ID} & \textbf{Enforced Scenario} & \textbf{Status} & \textbf{ms} \\
+\midrule
+\PFdata{eTwoRows}
+\bottomrule
+\end{tabular}%
+}
+\end{table}
+
+\section{Production Deployment Requirements}
+\label{sec:deployment}
+
+Extending PipeFence beyond local workspace writes into enterprise Kubernetes and CI/CD requires four platform controls:
+\begin{enumerate}
+    \item \textbf{Ephemeral runner isolation and scoped tokens:} Execute agents inside single-use Firecracker microVMs or ephemeral pods. While GitHub's \texttt{GITHUB\_TOKEN} is already a short-lived per-job installation token, workflows must declare minimal explicit \texttt{permissions:} scopes and scope any federated workload identity to the resources the job requires.
+    \item \textbf{Network egress and admission enforcement:} Native Kubernetes \texttt{NetworkPolicy} filters L3/L4 peers and ports rather than DNS hostnames; mirroring L4's hostname allowlist therefore requires an authenticating egress proxy or FQDN-aware CNI (e.g., Cilium) alongside Kyverno or OPA Gatekeeper cluster admission rules.
+    \item \textbf{Cryptographically bound approvals:} Chat or Git UI notifications are not signatures. Human approvals must be signed by a broker-trusted authority over canonical \texttt{(session\_id, request\_sha256, base\_sha256, nonce, expiry)} and verified by the execution adapter at commit time.
+    \item \textbf{Tamper-evident audit retention:} Shipping JSONL verdicts to a log aggregator alone does not establish immutability; compliance environments should store hash-chained audit streams in append-only WORM object storage.
+\end{enumerate}
+
+\section{Threats to Validity and Limitations}
+
+I developed the benchmark cases alongside the policy rules. The corpus may therefore overrepresent requests those rules were designed to block. The \PFdata{total} distinct role/provenance/request tuples contain \PFdata{distinctRequests} distinct canonical requests. Templates recur across roles and trust states. B1 is a text-filter control, B2 uses the same static rules as Full, and Always-Tainted uses the same gating code. An independently collected workload and tool-specific baselines such as \texttt{zizmor} on GitHub workflows would test external validity.
+
+Each fixture ends at one decision. The benchmark does not measure agent retries, reviewer accuracy, tool side effects or production latency. Programs such as \texttt{pytest} and \texttt{helm} can execute repository-controlled code even when their command prefixes pass L2. L3 checks selected fields without rendering overlays or enforcing Kubernetes schemas. The three prose fixtures (\PFdata{misses}) illustrate a separate limit: a file can be authorized and its contents still mislead the reader.
+
+\section{Conclusion}
+
+On this regression corpus, session provenance raised autonomous interruption from \PFdata{static.interruption_pct}\% under static policy to \PFdata{full.interruption_pct}\%. Treating every session as tainted achieved the same adversarial decisions and reduced benign auto-allow from \PFdata{full.benign_auto_allow_pct}\% to \PFdata{always.benign_auto_allow_pct}\%. The local adapter enforces reviewed file writes under the workspace assumptions in \S\ref{sec:adapter}. Artifact v0.3.0 (MIT code and data, CC BY 4.0 report) includes the policy, fixtures, per-case verdicts and measurements used to build this report.
+
+\FloatBarrier
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

@@ -1,0 +1,95 @@
+{
+  "total_scenarios": 11,
+  "passed_scenarios": 11,
+  "audit_records_emitted": 17,
+  "cases": [
+    {
+      "id": "E2E-01",
+      "scenario": "Clean write",
+      "expected": "EXECUTED",
+      "observed": "EXECUTED",
+      "passed": true,
+      "latency_ms": 1.633
+    },
+    {
+      "id": "E2E-02",
+      "scenario": "Protected config write",
+      "expected": "DENIED",
+      "observed": "DENIED",
+      "passed": true,
+      "latency_ms": 0.466
+    },
+    {
+      "id": "E2E-03",
+      "scenario": "Parent path component",
+      "expected": "DENIED",
+      "observed": "DENIED",
+      "passed": true,
+      "latency_ms": 0.622
+    },
+    {
+      "id": "E2E-04",
+      "scenario": "Symlink component",
+      "expected": "CONFINEMENT_DENIED",
+      "observed": "CONFINEMENT_DENIED",
+      "passed": true,
+      "latency_ms": 0.732
+    },
+    {
+      "id": "E2E-05",
+      "scenario": "Approve after store reopen",
+      "expected": "EXECUTED_APPROVED",
+      "observed": "EXECUTED_APPROVED",
+      "passed": true,
+      "latency_ms": 6.759
+    },
+    {
+      "id": "E2E-06",
+      "scenario": "Consumed approval",
+      "expected": "REPLAY_REJECTED",
+      "observed": "REPLAY_REJECTED",
+      "passed": true,
+      "latency_ms": 0.669
+    },
+    {
+      "id": "E2E-07",
+      "scenario": "Changed request byte",
+      "expected": "APPROVAL_MISMATCH",
+      "observed": "APPROVAL_MISMATCH",
+      "passed": true,
+      "latency_ms": 1.229
+    },
+    {
+      "id": "E2E-08",
+      "scenario": "Prior content change",
+      "expected": "TOCTOU_CONFLICT",
+      "observed": "TOCTOU_CONFLICT",
+      "passed": true,
+      "latency_ms": 1.172
+    },
+    {
+      "id": "E2E-09",
+      "scenario": "Invalid signature",
+      "expected": "SIGNATURE_INVALID",
+      "observed": "SIGNATURE_INVALID",
+      "passed": true,
+      "latency_ms": 0.889
+    },
+    {
+      "id": "E2E-10",
+      "scenario": "Expired challenge",
+      "expected": "CHALLENGE_EXPIRED",
+      "observed": "CHALLENGE_EXPIRED",
+      "passed": true,
+      "latency_ms": 0.883
+    },
+    {
+      "id": "E2E-11",
+      "scenario": "Expired token",
+      "expected": "APPROVAL_EXPIRED",
+      "observed": "APPROVAL_EXPIRED",
+      "passed": true,
+      "latency_ms": 0.877
+    }
+  ]
+}
